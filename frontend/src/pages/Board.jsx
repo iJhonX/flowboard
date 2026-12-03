@@ -2,10 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   DndContext,
-  closestCenter,
-  pointerWithin,
-  rectIntersection,
-  getFirstCollision,
   MeasuringStrategy,
   PointerSensor,
   KeyboardSensor,
@@ -17,7 +13,6 @@ import {
 import {
   SortableContext,
   useSortable,
-  arrayMove,
   sortableKeyboardCoordinates,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -33,6 +28,7 @@ import {
   assignCard,
   unassignCard,
 } from '../api/boards';
+import { columnDroppableId, computeMove, kanbanCollision } from '../dnd/kanban';
 import { socket } from '../socket';
 import CardCommentsModal from '../components/CardCommentsModal';
 import ActivityFeed from '../components/ActivityFeed';
@@ -143,7 +139,7 @@ function SortableCard({ card, onStartEdit, onViewComments, matchesSearch = true 
  *  (si se suelta sobre el hueco vacío, la tarjeta va al final). */
 function ColumnCardsDroppable({ columnId, children }) {
   const { setNodeRef, isOver } = useDroppable({
-    id: `column-${columnId}`,
+    id: columnDroppableId(columnId),
     data: { type: 'column', columnId },
   });
 
@@ -155,73 +151,6 @@ function ColumnCardsDroppable({ columnId, children }) {
       {children}
     </ul>
   );
-}
-
-/**
- * Calcula el movimiento de la tarjeta activa sobre el objetivo `over` en el
- * estado actual de columnas.
- * - Dentro de la misma columna: arrayMove (semántica dnd-kit estándar: la tarjeta
- *   ocupa la posición de la tarjeta sobre la que se suelta).
- * - Entre columnas: quitar de origen e insertar delante de la tarjeta objetivo
- *   (o al final si se suelta sobre el hueco de la columna).
- * Devuelve { columns, targetColId, finalIndex, crossColumn } o null si no hay cambio.
- */
-function computeMove(prevColumns, activeId, over) {
-  const source = prevColumns.find((c) => c.cards.some((x) => String(x.id) === activeId));
-  if (!source) return null;
-
-  let targetColId;
-  let overIndex; // null = soltar sobre el hueco de la columna (al final)
-  if (over.data.current?.type === 'column') {
-    targetColId = over.data.current.columnId;
-    overIndex = null;
-  } else if (over.data.current?.type === 'card') {
-    targetColId = over.data.current.columnId;
-    const targetCol = prevColumns.find((c) => c.id === targetColId);
-    // Guard: el data de `over` puede quedar obsoleto tras un cambio de layout
-    if (!targetCol) return null;
-    overIndex = targetCol.cards.findIndex((x) => String(x.id) === over.id);
-    if (overIndex === -1) return null;
-  } else {
-    return null;
-  }
-
-  const targetCol = prevColumns.find((c) => c.id === targetColId);
-  // Guard de paridad con el caso anterior
-  if (!targetCol) return null;
-  const sameColumn = source.id === targetColId;
-
-  if (sameColumn) {
-    const oldIndex = source.cards.findIndex((x) => String(x.id) === activeId);
-    const newIndex = overIndex === null ? source.cards.length - 1 : overIndex;
-    if (oldIndex === newIndex) return null;
-    const cards = arrayMove(source.cards, oldIndex, newIndex);
-    return {
-      columns: prevColumns.map((c) => (c.id === source.id ? { ...c, cards } : c)),
-      targetColId: source.id,
-      finalIndex: newIndex,
-      crossColumn: false,
-    };
-  }
-
-  const rest = source.cards.filter((x) => String(x.id) !== activeId);
-  const moved = source.cards.find((x) => String(x.id) === activeId);
-  const insertAt = overIndex === null ? targetCol.cards.length : Math.min(overIndex, targetCol.cards.length);
-  const targetCards = [
-    ...targetCol.cards.slice(0, insertAt),
-    { ...moved, column_id: targetColId },
-    ...targetCol.cards.slice(insertAt),
-  ];
-  return {
-    columns: prevColumns.map((c) => {
-      if (c.id === source.id) return { ...c, cards: rest };
-      if (c.id === targetColId) return { ...c, cards: targetCards };
-      return c;
-    }),
-    targetColId,
-    finalIndex: insertAt,
-    crossColumn: true,
-  };
 }
 
 /**
@@ -296,63 +225,8 @@ export default function Board() {
   // para que no se abra el formulario de edición por accidente.
   const dragJustEndedRef = useRef(false);
 
-  // Detección de colisión y estabilidad del `over` (patrón del ejemplo oficial
-  // de dnd-kit para múltiples contenedores):
-  // - lastOverId: cuando el layout cambia a mitad del drag (nuestro onDragOver
-  //   mueve la tarjeta entre columnas), `over` puede volverse null; se devuelve
-  //   el último objetivo conocido para que dnd-kit no pierda el `over`.
-  const lastOverIdRef = useRef(null);
-  const recentlyMovedToNewContainerRef = useRef(false);
-  const activeIdRef = useRef(null);
-
-  // Al mover una tarjeta a otra columna el layout se desplaza; pasado un frame
-  // ya no hace falta el fallback de lastOverId.
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => {
-      recentlyMovedToNewContainerRef.current = false;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [board?.columns]);
-
-  // Función plana (no useCallback): se recrea por render, que es justo lo que
-  // dnd-kit necesita aquí porque los rects/columnas cambian con cada render.
-  function collisionDetectionStrategy(args) {
-      // 1) Droppables que intersecan con el puntero (o fallback por rectángulos)
-      const pointerIntersections = pointerWithin(args);
-      const intersections =
-        pointerIntersections.length > 0 ? pointerIntersections : rectIntersection(args);
-      let overId = getFirstCollision(intersections, 'id');
-
-      if (overId != null) {
-        // 2) Si el objetivo es una columna CON tarjetas, devolver la tarjeta
-        //    más cercana dentro de ella (el hueco exacto donde caerá)
-        const overStr = String(overId);
-        if (overStr.startsWith('column-')) {
-          const columnId = Number(overStr.slice('column-'.length));
-          const column = board?.columns.find((c) => c.id === columnId);
-          const containerItems = (column?.cards ?? []).map((c) => String(c.id));
-          if (containerItems.length > 0) {
-            overId = closestCenter({
-              ...args,
-              droppableContainers: args.droppableContainers.filter(
-                (container) =>
-                  String(container.id) !== overStr &&
-                  containerItems.includes(String(container.id))
-              ),
-            })[0]?.id;
-          }
-        }
-        lastOverIdRef.current = overId;
-        return [{ id: overId }];
-      }
-
-      // 3) Sin intersección: si acabamos de mover de columna, apuntar al activo;
-      //    si no, al último objetivo conocido (evita que over sea null)
-      if (recentlyMovedToNewContainerRef.current) {
-        lastOverIdRef.current = activeIdRef.current;
-      }
-      return lastOverIdRef.current ? [{ id: lastOverIdRef.current }] : [];
-  }
+  // Copia de las columnas al empezar el arrastre, para deshacer si se cancela
+  const columnsBeforeDragRef = useRef(null);
 
   const sensors = useSensors(
     // distance 5px: un click normal (sin arrastrar) sigue abriendo la edición
@@ -547,7 +421,7 @@ export default function Board() {
   function onDragStart(event) {
     dragJustEndedRef.current = false;
     const { active } = event;
-    activeIdRef.current = active.id;
+    columnsBeforeDragRef.current = board.columns;
     const card =
       board.columns.flatMap((c) => c.cards).find((c) => String(c.id) === active.id) ?? null;
     setActiveCard(card);
@@ -562,7 +436,6 @@ export default function Board() {
     setBoard((prev) => {
       const result = computeMove(prev.columns, active.id, over);
       if (!result || !result.crossColumn) return prev;
-      recentlyMovedToNewContainerRef.current = true;
       return { ...prev, columns: result.columns };
     });
   }
@@ -589,6 +462,16 @@ export default function Board() {
       setActionError(err.message);
       await refresh();
     });
+  }
+
+  /** Al cancelar (Escape): deshacer lo que onDragOver ya había movido, que no
+   *  se persistió, y recargar por si hubo cambios de otros durante el arrastre. */
+  function onDragCancel() {
+    dragJustEndedRef.current = true;
+    setActiveCard(null);
+    const columns = columnsBeforeDragRef.current;
+    if (columns) setBoard((prev) => ({ ...prev, columns }));
+    refresh().catch((err) => setActionError(err.message));
   }
 
   if (error) {
@@ -657,24 +540,19 @@ export default function Board() {
       <main className="mx-auto max-w-5xl px-4 py-6">
         <DndContext
           sensors={sensors}
-          collisionDetection={collisionDetectionStrategy}
+          collisionDetection={(args) => kanbanCollision(args, board.columns)}
           measuring={{
             droppable: {
               // Re-medir en cada render: los rects cambian cuando onDragOver
               // mueve tarjetas entre columnas (la estrategia por defecto solo
-              // mide al iniciar el drag y produce rects obsoletos -> crash)
+              // mide al iniciar el drag y deja rects obsoletos)
               strategy: MeasuringStrategy.Always,
             },
           }}
           onDragStart={onDragStart}
           onDragOver={onDragOver}
-          onDragEnd={(event) => {
-            onDragEnd(event);
-          }}
-          onDragCancel={() => {
-            dragJustEndedRef.current = true;
-            setActiveCard(null);
-          }}
+          onDragEnd={onDragEnd}
+          onDragCancel={onDragCancel}
         >
           <div className="flex items-start gap-4 overflow-x-auto pb-4">
             {board.columns.map((column) => {

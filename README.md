@@ -94,7 +94,7 @@ Crea dos cuentas (`demo@flowboard.test` como owner y `demo.member@flowboard.test
 
 ```bash
 npm test --prefix backend    # 38 tests: auth, CRUD, permisos, defensa CSRF
-npm test --prefix frontend   # 12 tests: AuthContext, rutas protegidas, formularios
+npm test --prefix frontend   # 21 tests: AuthContext, rutas protegidas, formularios, arrastre del tablero
 ```
 
 Los tests de backend son de integración y usan las bases configuradas en `backend/.env`: cada archivo crea sus propios usuarios y los borra al terminar. Usá una base de pruebas, no la de producción.
