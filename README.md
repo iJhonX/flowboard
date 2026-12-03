@@ -81,6 +81,15 @@ npm run dev                              # backend :4000 + frontend :5173
 
 **`frontend/.env`** — `VITE_API_URL` y `VITE_SOCKET_URL` (URL del backend; se leen en tiempo de build).
 
+## Datos de demostración
+
+```bash
+npm run seed:demo --prefix backend -- --dry-run   # muestra qué se reemplazaría
+npm run seed:demo --prefix backend                # crea o restaura la demo
+```
+
+Crea dos cuentas (`demo@flowboard.test` como owner y `demo.member@flowboard.test` como member) con un equipo y un tablero con tarjetas, asignados, fechas, comentarios con menciones, actividad y notificaciones sin leer. La contraseña se define en `backend/src/db/seedDemo.js` (o con `DEMO_PASSWORD`). Solo reemplaza los equipos propiedad de esas dos cuentas; actúa sobre la base que indique `DATABASE_URL`.
+
 ## Tests
 
 ```bash
